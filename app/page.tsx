@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useRef, useEffect, useCallback } from 'react'
 import { 
   Search, 
   FileText, 
@@ -23,14 +23,33 @@ export default function Home() {
     driveUrl?: string
   } | null>(null)
 
+  // Holds the pending poll timer so it can be cancelled on a new run or unmount.
+  // window.setTimeout is used so the handle is a DOM `number`, not a Node Timeout.
+  const pollTimer = useRef<number | null>(null)
+  const runId = useRef(0)
+
+  const stopPolling = useCallback(() => {
+    if (pollTimer.current !== null) {
+      window.clearTimeout(pollTimer.current)
+      pollTimer.current = null
+    }
+    // Invalidate any in-flight poll loop.
+    runId.current += 1
+  }, [])
+
+  useEffect(() => stopPolling, [stopPolling])
+
   const handleGenerateReport = async () => {
     if (!keyword.trim()) return
-    
+
+    stopPolling()
+    const thisRun = runId.current
+
     setIsGenerating(true)
     setStatus('processing')
     setMessage('Starting report generation...')
     setReportData(null)
-    
+
     try {
       const response = await fetch('/api/generate-report', {
         method: 'POST',
@@ -39,18 +58,18 @@ export default function Home() {
         },
         body: JSON.stringify({ keyword: keyword.trim() }),
       })
-      
+
       const data = await response.json()
-      
+
       if (!response.ok) {
-        throw new Error(data.error || 'Failed to generate report')
+        throw new Error(data.details || data.error || 'Failed to generate report')
       }
-      
-      setMessage('Report generation started! Processing in background...')
-      
-      // Start polling for completion (add "Global" prefix and "Market" suffix to match n8n processing)
-      pollForCompletion("Global " + keyword.trim() + " Market")
-      
+
+      setMessage('Report generation started. Processing in background...')
+
+      // Poll with the raw keyword: the server normalizes both the stored key and
+      // the lookup key, so n8n's "Global X Market" rewording no longer matters.
+      pollForCompletion(keyword.trim(), thisRun)
     } catch (error) {
       console.error('Error generating report:', error)
       setStatus('error')
@@ -60,59 +79,86 @@ export default function Home() {
     }
   }
 
-  const pollForCompletion = async (reportKeyword: string) => {
-    const maxAttempts = 60 // Poll for up to 5 minutes (60 * 5 seconds)
+  const pollForCompletion = (reportKeyword: string, thisRun: number) => {
+    const maxAttempts = 60 // 60 * 5s = 5 minutes
     let attempts = 0
-    
+    let consecutiveMisses = 0
+
+    const scheduleNext = () => {
+      if (runId.current !== thisRun) return
+      pollTimer.current = window.setTimeout(poll, 5000)
+    }
+
     const poll = async () => {
+      if (runId.current !== thisRun) return
+      attempts++
+
       try {
-        attempts++
-        
-        const response = await fetch(`/api/webhook/n8n-callback?keyword=${encodeURIComponent(reportKeyword)}`)
+        const response = await fetch(
+          `/api/webhook/n8n-callback?keyword=${encodeURIComponent(reportKeyword)}`,
+          { cache: 'no-store' }
+        )
         const data = await response.json()
-        
+
         if (response.ok && data.status === 'completed') {
           setStatus('completed')
           setMessage('Report generated successfully!')
           setReportData({
             pdfUrl: data.pdfUrl,
-            driveUrl: data.driveUrl
+            driveUrl: data.driveUrl,
           })
           return
         }
-        
+
         if (data.status === 'error') {
           setStatus('error')
           setMessage(data.error || 'Report generation failed')
           return
         }
-        
-        // Continue polling if still processing and haven't exceeded max attempts
+
+        // "unknown" means the callback never arrived. A single miss right after
+        // submission is normal (n8n has not started), but a sustained miss means
+        // the callback cannot reach this instance - usually a missing shared
+        // store or a bad callback URL. Stop rather than poll for five minutes.
+        if (data.status === 'unknown') {
+          consecutiveMisses++
+          if (consecutiveMisses >= 6) {
+            setStatus('error')
+            setMessage(
+              'No status update received from the workflow. Check that n8n calls back to /api/webhook/n8n-callback and that UPSTASH_REDIS_REST_URL/TOKEN are set when deployed to a serverless host.'
+            )
+            return
+          }
+        } else {
+          consecutiveMisses = 0
+        }
+
         if (attempts < maxAttempts) {
-          setTimeout(poll, 5000) // Poll every 5 seconds
+          scheduleNext()
         } else {
           setStatus('error')
           setMessage('Report generation timed out. Please try again.')
         }
-        
       } catch (error) {
         console.error('Error polling for completion:', error)
         if (attempts < maxAttempts) {
-          setTimeout(poll, 5000) // Continue polling on error
+          scheduleNext()
         } else {
           setStatus('error')
           setMessage('Failed to check report status')
         }
       }
     }
-    
-    // Start polling after a short delay
-    setTimeout(poll, 5000)
+
+    pollTimer.current = window.setTimeout(poll, 5000)
   }
 
   const handleDownload = async (pdfUrl: string, keyword: string) => {
     try {
       const response = await fetch(pdfUrl)
+      if (!response.ok) {
+        throw new Error(`Download failed with status ${response.status}`)
+      }
       const blob = await response.blob()
       const url = window.URL.createObjectURL(blob)
       const a = document.createElement('a')
@@ -121,6 +167,7 @@ export default function Home() {
       a.download = `${keyword.replace(/\s+/g, '_')}_Market_Research_Report.pdf`
       document.body.appendChild(a)
       a.click()
+      a.remove()
       window.URL.revokeObjectURL(url)
     } catch (error) {
       console.error('Error downloading PDF:', error)

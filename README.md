@@ -31,7 +31,7 @@ AI-powered healthcare market research report generator that creates comprehensiv
 
 ```bash
 git clone https://github.com/getzero11/healthcare-research-agent.git
-cd healthcare-research-agent/healthcare-market-research-app
+cd healthcare-research-agent
 ```
 
 ### 2. Install Dependencies
@@ -98,18 +98,51 @@ See `DEPLOYMENT.md` for detailed n8n workflow configuration.
 - `POST /api/webhook/n8n-callback` - Receive completion notifications
 - `GET /api/webhook/n8n-callback?keyword=X` - Check report status
 
+## Testing the full flow without n8n
+
+No live n8n instance or DeepSeek credentials are required to verify the whole
+request/callback cycle. `tests/mock-n8n.js` stands in for the workflow: it accepts
+the trigger, acknowledges it the way n8n does, then calls back with a finished
+report — including the keyword rewrite (`diabetes` → `Global diabetes Market`) that
+the real prompt performs.
+
+```bash
+# terminal 1 — stand-in for the n8n webhook
+npm run mock:n8n
+
+# terminal 2 — the app, pointed at the mock
+N8N_WEBHOOK_URL=http://127.0.0.1:4999/webhook/healthcare npm start
+
+# terminal 3 — drive it
+curl -X POST localhost:3000/api/generate-report \
+     -H 'Content-Type: application/json' -d '{"keyword":"diabetes"}'
+curl 'localhost:3000/api/webhook/n8n-callback?keyword=diabetes'   # processing
+sleep 2
+curl 'localhost:3000/api/webhook/n8n-callback?keyword=diabetes'   # completed
+```
+
+The final poll returns `status: "completed"` with `pdfUrl` and `driveUrl` even
+though the callback stored the rewritten key — that round trip is the behaviour
+that was broken, and it is what this harness proves.
+
+Override `MOCK_N8N_PORT` and `CALLBACK_URL` if the defaults do not fit.
+
 ## Project Structure
 
 ```
-healthcare-market-research-app/
+healthcare-research-agent/
 ├── app/
 │   ├── api/
 │   │   ├── generate-report/     # Report generation endpoint
 │   │   └── webhook/
-│   │       └── n8n-callback/    # n8n completion callback
+│   │       └── n8n-callback/    # n8n completion callback + status lookup
 │   ├── globals.css              # Global styles
 │   ├── layout.tsx               # App layout
 │   └── page.tsx                 # Main application page
+├── lib/
+│   └── report-store.ts          # Shared report/status store
+├── tests/
+│   └── mock-n8n.js              # Stand-in webhook for local end-to-end testing
 ├── .env                         # Environment variables
 ├── .env.example                 # Environment template
 ├── DEPLOYMENT.md                # Deployment guide

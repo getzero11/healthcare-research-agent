@@ -1,74 +1,76 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { setReportState } from '@/lib/report-store'
 
 export async function POST(request: NextRequest) {
   try {
-    console.log('=== Generate Report API Called ===');
-    
     const requestBody = await request.json()
-    console.log('Full request body:', JSON.stringify(requestBody, null, 2));
-    
     const { keyword } = requestBody
-    console.log('Keyword received:', keyword);
-    
-    if (!keyword || typeof keyword !== 'string') {
-      console.log('❌ Invalid keyword');
+
+    if (!keyword || typeof keyword !== 'string' || !keyword.trim()) {
       return NextResponse.json({ error: 'Invalid keyword' }, { status: 400 })
     }
 
-    console.log('✅ Processing request for keyword:', keyword.trim());
+    const trimmed = keyword.trim()
 
-    // Trigger n8n workflow via webhook
     const n8nWebhookUrl = process.env.N8N_WEBHOOK_URL?.trim()
     if (!n8nWebhookUrl) {
-      throw new Error('N8N webhook URL not configured')
+      // A misconfigured server is our problem, not the caller's.
+      return NextResponse.json(
+        { error: 'Server is not configured: N8N_WEBHOOK_URL is missing' },
+        { status: 500 }
+      )
     }
 
-    console.log('Triggering n8n webhook...');
-    console.log('Webhook URL:', n8nWebhookUrl);
-    
-    const webhookPayload = {
-      keyword: keyword.trim()
-    }
-    console.log('Webhook payload:', JSON.stringify(webhookPayload, null, 2));
+    // Mark the report as accepted before n8n is called. n8n may finish and fire
+    // its callback before this request returns, in which case a later write of
+    // "processing" would overwrite the completed result.
+    await setReportState(trimmed, { status: 'processing', keyword: trimmed })
 
     try {
       const webhookResponse = await fetch(n8nWebhookUrl, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(webhookPayload),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keyword: trimmed }),
+        // Do not hang the request for the platform default timeout.
+        signal: AbortSignal.timeout(30_000),
       })
 
       if (!webhookResponse.ok) {
-        throw new Error(`Webhook failed with status: ${webhookResponse.status}`)
+        const detail = await webhookResponse.text().catch(() => '')
+        await setReportState(trimmed, {
+          status: 'error',
+          keyword: trimmed,
+          error: `n8n webhook returned ${webhookResponse.status}`,
+        })
+        return NextResponse.json(
+          {
+            error: 'Failed to start report generation',
+            details: `n8n webhook returned ${webhookResponse.status}${detail ? `: ${detail.slice(0, 300)}` : ''}`,
+          },
+          { status: 502 }
+        )
       }
-
-      const responseData = await webhookResponse.json()
-      console.log('✅ n8n webhook triggered successfully');
-      console.log('Webhook response status:', webhookResponse.status);
-      console.log('Webhook response data:', responseData);
 
       return NextResponse.json({
         success: true,
         message: 'Report generation started',
-        keyword: keyword.trim(),
-        status: 'processing'
+        keyword: trimmed,
+        status: 'processing',
       })
-
-    } catch (webhookError: any) {
-      console.error('❌ Failed to trigger n8n webhook:', webhookError.message)
-      
-      return NextResponse.json({ 
-        error: 'Failed to start report generation',
-        details: webhookError.message
-      }, { status: 500 })
+    } catch (webhookError) {
+      const detail = webhookError instanceof Error ? webhookError.message : String(webhookError)
+      await setReportState(trimmed, {
+        status: 'error',
+        keyword: trimmed,
+        error: `Could not reach n8n: ${detail}`,
+      })
+      return NextResponse.json(
+        { error: 'Failed to start report generation', details: detail },
+        { status: 502 }
+      )
     }
-
   } catch (error) {
-    console.error('❌ Error in generate-report:', error)
-    return NextResponse.json({ 
-      error: 'Internal server error' 
-    }, { status: 500 })
+    console.error('Error in generate-report:', error)
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }
